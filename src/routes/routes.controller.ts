@@ -4,8 +4,9 @@ import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, 
 import { Repository } from 'typeorm';
 import { UserId } from '../common/auth.js';
 import { SavedRoute, type Vehicle } from '../common/entities.js';
-import { defined } from '../common/util.js';
+import { defined, distanceToLine } from '../common/util.js';
 import { ALONG_KINDS, AlongRouteProvider, type AlongKind, RoutingProvider } from '../providers/providers.js';
+import { type Guide, GuideService, nearestIndex, pathLength, prepend } from './guide.js';
 import { RouteStatusService } from './route-status.service.js';
 
 const VEH = ['car', 'bike2', 'cycle', 'walk'];
@@ -63,6 +64,15 @@ class PreviewDto {
   @IsOptional() @IsIn(VEH) vehicle?: Vehicle;
 }
 
+class GuideDto {
+  /** Where the phone is now. Off the route, the guidance starts from here. */
+  @IsOptional() @IsNumber() @Min(-90) @Max(90) lat?: number;
+  @IsOptional() @IsNumber() @Min(-180) @Max(180) lon?: number;
+  /** The last place the phone was on the route, so a reroute rejoins it ahead rather than behind. */
+  @IsOptional() @IsNumber() @Min(-90) @Max(90) lastLat?: number;
+  @IsOptional() @IsNumber() @Min(-180) @Max(180) lastLon?: number;
+}
+
 @Controller('v1/routes')
 export class RoutesController {
   constructor(
@@ -70,6 +80,7 @@ export class RoutesController {
     private routing: RoutingProvider,
     private statusSvc: RouteStatusService,
     private along: AlongRouteProvider,
+    private guides: GuideService,
   ) {}
 
   private async own(userId: number, id: number) {
@@ -151,6 +162,39 @@ export class RoutesController {
     const geometry = st.bypass?.geometry ?? r.geometry;
     const places = await this.along.search(`${r.id}:${st.bypass ? 'bypass' : 'route'}:${r.vehicle}`, geometry, kind as AlongKind);
     return { kind, onBypass: !!st.bypass, places };
+  }
+
+  /**
+   * Turn-by-turn guidance for the route (its bypass, if there is one). Given where the phone is and it is off the
+   * route, the guidance first leads back onto the route, ahead of where the phone last was on it.
+   */
+  @Post(':id/guide')
+  @HttpCode(200)
+  async guide(@UserId() userId: number, @Param('id', ParseIntPipe) id: number, @Body() d: GuideDto) {
+    const r = await this.own(userId, id);
+    const st = await this.statusSvc.status(r);
+    const path = st.bypass?.geometry ?? r.geometry;
+    const total = Math.max(1, pathLength(path));
+    let minutes = st.bypass?.minutes ?? st.nowMin;
+    const here: [number, number] | null = d.lat != null && d.lon != null ? [d.lon, d.lat] : null;
+    let g: Guide;
+    let rerouted = false;
+    if (here && path.length >= 2 && distanceToLine(here, path) > 120) {
+      rerouted = true;
+      const hint = d.lastLat != null && d.lastLon != null ? nearestIndex(path, [d.lastLon, d.lastLat]) : 0;
+      const j = nearestIndex(path, here, hint);
+      const rest = path.slice(j);
+      if (rest.length >= 2 && pathLength(rest) > 300) {
+        const [lead, along] = await Promise.all([this.guides.between(here, path[j], r.vehicle), this.guides.along(rest, r.vehicle)]);
+        g = lead ? prepend(lead, along) : along;
+      } else {
+        g = (await this.guides.between(here, [r.toLon, r.toLat], r.vehicle)) ?? (await this.guides.along(path, r.vehicle));
+      }
+      minutes = Math.max(1, Math.round((minutes * g.distanceM) / total));
+    } else {
+      g = await this.guides.along(path, r.vehicle);
+    }
+    return { ...g, minutes, rerouted, onBypass: !!st.bypass, vehicle: r.vehicle, toName: r.toName };
   }
 
   @Get(':id/status')

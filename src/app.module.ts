@@ -12,6 +12,7 @@ import { NotificationsController } from './notifications/notifications.controlle
 import { PROVIDERS } from './providers/providers.js';
 import { RemindersController } from './reminders/reminders.controller.js';
 import { AlertsJob } from './routes/alerts.job.js';
+import { GuideService } from './routes/guide.js';
 import { RouteStatusService } from './routes/route-status.service.js';
 import { RoutesController } from './routes/routes.controller.js';
 import { MeController } from './users/me.controller.js';
@@ -52,6 +53,6 @@ function databaseOptions(): TypeOrmModuleOptions {
     }),
   ],
   controllers: [AuthController, MeController, RoutesController, RemindersController, NotificationsController, InfoController, ChatController, VoiceController],
-  providers: [...PROVIDERS, RouteStatusService, AlertsJob, { provide: APP_GUARD, useClass: JwtAuthGuard }],
+  providers: [...PROVIDERS, RouteStatusService, GuideService, AlertsJob, { provide: APP_GUARD, useClass: JwtAuthGuard }],
 })
 export class AppModule {}
