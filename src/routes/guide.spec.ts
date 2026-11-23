@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { guideFromBends, joinLegs, nearestIndex, prepend, stepText, turnModifier } from './guide.js';
+import { guideFromBends, joinLegs, nearestIndex, prepend, stepText, turnModifier, withStop } from './guide.js';
 
 const step = (type: string, coords: [number, number][], modifier?: string, name = '') => ({
   distance: 0, name, geometry: { coordinates: coords }, maneuver: { type, modifier, location: coords[0] },
@@ -50,5 +50,12 @@ describe('guide', () => {
     expect(g.steps[1].i).toBe(3);
     expect(nearestIndex(g.geometry, [0.0021, 0.001])).toBe(3);
     expect(nearestIndex(g.geometry, [0, 0], 2)).toBe(2);
+  });
+
+  it('makes a stop part of the trip', () => {
+    const g = withStop(guideFromBends([[0, 0], [0, 0.001]]), guideFromBends([[0, 0.001], [0.001, 0.001]]));
+    expect(g.geometry).toHaveLength(3);
+    expect(g.steps.map((s) => s.type)).toEqual(['depart', 'stop', 'arrive']);
+    expect(g.steps.map((s) => s.i)).toEqual([0, 1, 2]);
   });
 });

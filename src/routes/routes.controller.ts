@@ -6,7 +6,7 @@ import { UserId } from '../common/auth.js';
 import { SavedRoute, type Vehicle } from '../common/entities.js';
 import { defined, distanceToLine } from '../common/util.js';
 import { ALONG_KINDS, AlongRouteProvider, type AlongKind, RoutingProvider } from '../providers/providers.js';
-import { type Guide, GuideService, nearestIndex, pathLength, prepend } from './guide.js';
+import { type Guide, guideFromBends, GuideService, nearestIndex, pathLength, prepend, withStop } from './guide.js';
 import { RouteStatusService } from './route-status.service.js';
 
 const VEH = ['car', 'bike2', 'cycle', 'walk'];
@@ -71,6 +71,9 @@ class GuideDto {
   /** The last place the phone was on the route, so a reroute rejoins it ahead rather than behind. */
   @IsOptional() @IsNumber() @Min(-90) @Max(90) lastLat?: number;
   @IsOptional() @IsNumber() @Min(-180) @Max(180) lastLon?: number;
+  /** A stop on the way (a petrol pump, food, an ATM...): go there first, then back onto the route. */
+  @IsOptional() @IsNumber() @Min(-90) @Max(90) viaLat?: number;
+  @IsOptional() @IsNumber() @Min(-180) @Max(180) viaLon?: number;
 }
 
 @Controller('v1/routes')
@@ -179,7 +182,10 @@ export class RoutesController {
     const here: [number, number] | null = d.lat != null && d.lon != null ? [d.lon, d.lat] : null;
     let g: Guide;
     let rerouted = false;
-    if (here && path.length >= 2 && distanceToLine(here, path) > 120) {
+    if (d.viaLat != null && d.viaLon != null && path.length >= 2) {
+      g = await this.viaStop(r, path, here, [d.viaLon, d.viaLat], d.lastLat != null && d.lastLon != null ? [d.lastLon, d.lastLat] : null);
+      minutes = Math.max(1, Math.round((minutes * g.distanceM) / total));
+    } else if (here && path.length >= 2 && distanceToLine(here, path) > 120) {
       rerouted = true;
       const hint = d.lastLat != null && d.lastLon != null ? nearestIndex(path, [d.lastLon, d.lastLat]) : 0;
       const j = nearestIndex(path, here, hint);
@@ -195,6 +201,25 @@ export class RoutesController {
       g = await this.guides.along(path, r.vehicle);
     }
     return { ...g, minutes, rerouted, onBypass: !!st.bypass, vehicle: r.vehicle, toName: r.toName };
+  }
+
+  /**
+   * From where the phone is (or the start) to the stop, then back onto the route ahead of the stop and on to
+   * the destination. Without the router, the legs to and from the stop are straight lines.
+   */
+  private async viaStop(r: SavedRoute, path: [number, number][], here: [number, number] | null, via: [number, number], last: [number, number] | null): Promise<Guide> {
+    const line = async (a: [number, number], b: [number, number]) => (await this.guides.between(a, b, r.vehicle)) ?? guideFromBends([a, b]);
+    const start = here ?? path[0];
+    const fromIdx = nearestIndex(path, last ?? start);
+    // Rejoin where the stop is closest to the route, never behind where you already are.
+    const j = nearestIndex(path, via, fromIdx);
+    const rest = path.slice(j);
+    const [toStop, back, along] = await Promise.all([
+      line(start, via),
+      rest.length >= 2 && pathLength(rest) > 300 ? line(via, path[j]) : line(via, [r.toLon, r.toLat]),
+      rest.length >= 2 && pathLength(rest) > 300 ? this.guides.along(rest, r.vehicle) : Promise.resolve(null),
+    ]);
+    return withStop(toStop, along ? prepend(back, along) : back);
   }
 
   @Get(':id/status')

@@ -254,3 +254,11 @@ export function prepend(lead: Guide, rest: Guide): Guide {
   const geometry = [...lead.geometry, ...rest.geometry.slice(1)];
   return { geometry, steps: [...leadSteps, ...restSteps], distanceM: lead.distanceM + rest.distanceM };
 }
+
+/** Joins the way to a stop onto the way from it: the stop becomes a "stop" step instead of the end of the trip. */
+export function withStop(toStop: Guide, fromStop: Guide): Guide {
+  const offset = toStop.geometry.length - 1;
+  const lead = toStop.steps.map((s) => (s.type === 'arrive' ? { ...s, type: 'stop', text: 'You have reached your stop' } : s));
+  const rest = fromStop.steps.filter((s) => s.type !== 'depart').map((s) => ({ ...s, i: s.i + offset }));
+  return { geometry: [...toStop.geometry, ...fromStop.geometry.slice(1)], steps: [...lead, ...rest], distanceM: toStop.distanceM + fromStop.distanceM };
+}

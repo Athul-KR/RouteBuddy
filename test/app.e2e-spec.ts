@@ -91,6 +91,9 @@ describe('Everyday Buddy API (e2e)', () => {
     expect(g.body.steps[0].type).toBe('depart');
     expect(g.body.steps.at(-1)).toMatchObject({ type: 'arrive', i: g.body.geometry.length - 1 });
     expect(g.body).toMatchObject({ rerouted: false, toName: 'B' });
+    const v = await request(app.getHttpServer()).post(`/v1/routes/${r.body.id}/guide`).set(auth()).send({ lat: 8.5466, lon: 76.9426, viaLat: 8.53, viaLon: 76.952 }).expect(200);
+    expect(v.body.steps.map((s: { type: string }) => s.type)).toContain('stop');
+    expect(v.body.steps.at(-1).type).toBe('arrive');
     await request(app.getHttpServer()).post(`/v1/routes/${r.body.id}/guide`).set(auth()).send({ lat: 'x' }).expect(400);
     await request(app.getHttpServer()).get(`/v1/routes/${r.body.id}/places?kind=casino`).set(auth()).expect(400);
     await request(app.getHttpServer()).get(`/v1/routes/999999/places?kind=petrol`).set(auth()).expect(404);
