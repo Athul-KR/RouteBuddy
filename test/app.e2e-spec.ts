@@ -175,6 +175,9 @@ describe('Everyday Buddy API (e2e)', () => {
     await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: '**' }).expect(400);
     const prep = await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: 'Hello there' }).expect(200);
     expect(prep.body.url).toMatch(/^\/v1\/voice\/stream\/[A-Za-z0-9_-]{20,}\.mp3$/);
+    // Voice samples from Settings are short, and have their own allowance.
+    await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: 'Hi '.repeat(200), sample: true }).expect(400);
+    await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: 'Hi, I am Buddy.', sample: true }).expect(200);
     await request(app.getHttpServer()).get('/v1/voice/stream/not-a-real-link.mp3').expect(404);
     if (saved === undefined) delete process.env.ELEVENLABS_API_KEY; else process.env.ELEVENLABS_API_KEY = saved;
   });

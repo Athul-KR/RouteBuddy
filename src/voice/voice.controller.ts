@@ -14,9 +14,9 @@ import {
   Res,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { IsBoolean, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 import type { Response } from 'express';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { Public, UserId } from '../common/auth.js';
 import { TtlCache } from '../common/util.js';
 
@@ -29,6 +29,16 @@ const TTS_MODEL = process.env.ELEVENLABS_TTS_MODEL ?? 'eleven_v4_turbo';
 const VOICE_ID = process.env.ELEVENLABS_VOICE_ID ?? 'JBFqnCBsd6RMkjVDRZzb';
 /** Requests per user per hour, for each of listening and speaking, to keep the bill predictable. */
 const HOURLY_LIMIT = Number(process.env.VOICE_HOURLY_LIMIT ?? 40);
+/**
+ * Voice samples in Settings have their own allowance, so trying out voices doesn't use up Buddy's replies.
+ * A sample is short, and the same sample in the same voice is served from memory without counting.
+ */
+const SAMPLE_HOURLY_LIMIT = Number(process.env.VOICE_SAMPLE_HOURLY_LIMIT ?? 60);
+const MAX_SAMPLE_CHARS = 300;
+/** Finished audio is kept this long, so replaying a reply or a sample costs nothing. */
+const AUDIO_CACHE_MS = 6 * 60 * 60 * 1000;
+/** Audio larger than this isn't kept in memory (a long reply is about 1 MB). */
+const MAX_CACHED_AUDIO = 2 * 1024 * 1024;
 /** Recordings longer than this aren't accepted (the app stops at 60 s). */
 const MAX_AUDIO_BYTES = 3 * 1024 * 1024;
 
@@ -38,6 +48,14 @@ class SpeakDto {
   @IsOptional() @IsString() @MaxLength(5) lang?: string;
   /** The voice the user picked in Settings; the server's default when left out. */
   @IsOptional() @Matches(/^[A-Za-z0-9]{8,40}$/, { message: 'Unknown voice.' }) voice?: string;
+  /** A voice sample from Settings: counted separately from replies. */
+  @IsOptional() @IsBoolean() sample?: boolean;
+}
+
+/** When the hourly allowance resets (the top of the hour), as words for the message. */
+export function untilNextHour(now = new Date()): string {
+  const min = 60 - now.getMinutes();
+  return min <= 1 ? 'in a minute' : `in ${min} minutes`;
 }
 
 /**
@@ -53,6 +71,9 @@ class AudioJob {
   add(chunk: Buffer) {
     this.chunks.push(chunk);
     this.wake();
+  }
+  get size() {
+    return this.chunks.reduce((n, c) => n + c.length, 0);
   }
   finish(failed = false) {
     this.done = true;
@@ -71,7 +92,7 @@ class AudioJob {
 }
 
 /** What a stream link plays: kept for two minutes. */
-interface Ticket { text: string; lang: 'ml' | 'en'; voice: string; job?: AudioJob }
+interface Ticket { text: string; lang: 'ml' | 'en'; voice: string; key: string; job?: AudioJob }
 
 /** A voice the user can pick, as the app shows it. */
 export interface VoiceOption {
@@ -134,6 +155,18 @@ export class VoiceController {
   private usage = new TtlCache<number>();
   private voices = new TtlCache<VoiceOption[]>();
   private tickets = new TtlCache<Ticket>();
+  /** Audio already made (or being made), by voice, language and text. */
+  private audio = new TtlCache<AudioJob>();
+
+  private audioKey(voice: string, lang: string, text: string) {
+    return createHash('sha256').update(`${voice}|${lang}|${text}`).digest('base64url');
+  }
+
+  /** Audio for this text that is ready or still coming, unless making it failed. */
+  private cached(key: string): AudioJob | undefined {
+    const job = this.audio.get(key);
+    return job && !job.failed ? job : undefined;
+  }
 
   private key(): string {
     const k = (process.env.ELEVENLABS_API_KEY ?? '').trim().replace(/^["']|["']$/g, '').trim();
@@ -144,7 +177,13 @@ export class VoiceController {
   private count(userId: number, kind: string) {
     const k = `${kind}:${userId}:${new Date().toISOString().slice(0, 13)}`;
     const used = this.usage.get(k) ?? 0;
-    if (used >= HOURLY_LIMIT) throw new HttpException('You have used voice a lot this hour. Try again a little later, or type instead.', HttpStatus.TOO_MANY_REQUESTS);
+    if (kind === 'sample' && used >= SAMPLE_HOURLY_LIMIT) {
+      throw new HttpException(`You've played a lot of samples this hour. Try again ${untilNextHour()}.`, HttpStatus.TOO_MANY_REQUESTS);
+    }
+    if (kind !== 'sample' && used >= HOURLY_LIMIT) {
+      const what = kind === 'stt' ? 'Voice input' : 'Reading aloud';
+      throw new HttpException(`${what} has reached its limit for this hour. It works again ${untilNextHour()}; you can type meanwhile.`, HttpStatus.TOO_MANY_REQUESTS);
+    }
     this.usage.set(k, used + 1, 60 * 60 * 1000);
   }
 
@@ -201,9 +240,14 @@ export class VoiceController {
     this.key();
     const text = speakable(d.text);
     if (!text) throw new BadRequestException('Nothing to read aloud.');
-    this.count(userId, 'tts');
+    if (d.sample && text.length > MAX_SAMPLE_CHARS) throw new BadRequestException('A sample is a sentence or two.');
+    const lang = speechLang(text, d.lang), voice = d.voice ?? VOICE_ID;
+    const key = this.audioKey(voice, lang, text);
+    // Heard before (the same reply again, or a sample already played): no new audio is made, so nothing is counted.
+    const job = this.cached(key);
+    if (!job) this.count(userId, d.sample ? 'sample' : 'tts');
     const id = randomBytes(18).toString('base64url');
-    this.tickets.set(id, { text, lang: speechLang(text, d.lang), voice: d.voice ?? VOICE_ID }, 2 * 60 * 1000);
+    this.tickets.set(id, { text, lang, voice, key, job }, 2 * 60 * 1000);
     return { url: `/v1/voice/stream/${id}.mp3` };
   }
 
@@ -212,7 +256,7 @@ export class VoiceController {
   async stream(@Param('id') raw: string, @Res() out: Response) {
     const t = this.tickets.get(raw.replace(/\.mp3$/, ''));
     if (!t) throw new NotFoundException('This audio has expired.');
-    if (!t.job) t.job = this.make(t);
+    if (!t.job) t.job = this.cached(t.key) ?? this.make(t);
     const job = t.job;
     out.setHeader('content-type', 'audio/mpeg');
     out.setHeader('cache-control', 'no-store');
@@ -230,7 +274,9 @@ export class VoiceController {
   /** Asks ElevenLabs for the audio and keeps the chunks as they arrive. */
   private make(t: Ticket): AudioJob {
     const job = new AudioJob();
-    (async () => {
+    // Shared while it's being made too, so a second request for the same words joins this one.
+    this.audio.set(t.key, job, AUDIO_CACHE_MS);
+    void (async () => {
       try {
         const res = await fetch(`${API}/text-to-speech/${t.voice}/stream?output_format=mp3_44100_64`, {
           method: 'POST',
@@ -244,6 +290,8 @@ export class VoiceController {
         }
         for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) job.add(Buffer.from(chunk));
         job.finish();
+        // Too big to keep: let it go once the current listeners have it.
+        if (job.size > MAX_CACHED_AUDIO) this.audio.set(t.key, job, -1);
       } catch (e) {
         this.log.error(`ElevenLabs stream failed: ${(e as Error).message}`);
         job.finish(true);
@@ -259,7 +307,8 @@ export class VoiceController {
     const key = this.key();
     const text = speakable(d.text);
     if (!text) throw new BadRequestException('Nothing to read aloud.');
-    this.count(userId, 'tts');
+    if (d.sample && text.length > MAX_SAMPLE_CHARS) throw new BadRequestException('A sample is a sentence or two.');
+    this.count(userId, d.sample ? 'sample' : 'tts');
     const res = await fetch(`${API}/text-to-speech/${d.voice ?? VOICE_ID}?output_format=mp3_44100_64`, {
       method: 'POST',
       headers: { 'xi-api-key': key, 'content-type': 'application/json', accept: 'audio/mpeg' },
