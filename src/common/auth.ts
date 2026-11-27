@@ -15,21 +15,31 @@ import { User } from './entities.js';
 export const IS_PUBLIC = 'isPublic';
 export const Public = () => SetMetadata(IS_PUBLIC, true);
 
-export interface TokenPayload { sub: number; typ: 'access' | 'refresh'; ca: number }
+export interface TokenPayload { sub: number; typ: 'access' | 'refresh'; ca: number; tv?: number }
 
 /**
  * Tokens name the account by id and by when it was created. Ids restart when the database is reset,
- * so the id alone could point an old token at someone else's new account.
+ * so the id alone could point an old token at someone else's new account. They also carry the account's
+ * token version, which goes up when the password changes, so tokens from before the change stop working.
  */
-export function tokenClaims(user: Pick<User, 'id' | 'createdAt'>, typ: TokenPayload['typ']): TokenPayload {
-  return { sub: user.id, typ, ca: new Date(user.createdAt).getTime() };
+export function tokenClaims(user: Pick<User, 'id' | 'createdAt' | 'tokenVersion'>, typ: TokenPayload['typ']): TokenPayload {
+  return { sub: user.id, typ, ca: new Date(user.createdAt).getTime(), tv: user.tokenVersion ?? 0 };
 }
 
-/** True when the token's account still exists and is the same account it was issued for. */
+/** A fresh access token (1 hour) and refresh token (30 days) for [user]. */
+export async function issueTokens(jwt: JwtService, user: User) {
+  return {
+    accessToken: await jwt.signAsync(tokenClaims(user, 'access'), { expiresIn: '1h' }),
+    refreshToken: await jwt.signAsync(tokenClaims(user, 'refresh'), { expiresIn: '30d' }),
+  };
+}
+
+/** True when the token's account still exists, is the same account it was issued for, and the password hasn't changed since. */
 export async function tokenUserValid(users: Repository<User>, p: TokenPayload): Promise<boolean> {
   if (typeof p.sub !== 'number' || typeof p.ca !== 'number') return false;
-  const u = await users.findOne({ where: { id: p.sub }, select: { id: true, createdAt: true } });
-  return !!u && new Date(u.createdAt).getTime() === p.ca;
+  const u = await users.findOne({ where: { id: p.sub }, select: { id: true, createdAt: true, tokenVersion: true } });
+  // Tokens issued before versions existed have none; they count as version 0.
+  return !!u && new Date(u.createdAt).getTime() === p.ca && (p.tv ?? 0) === (u.tokenVersion ?? 0);
 }
 
 /** Injects the signed-in user's id. */

@@ -16,7 +16,7 @@ describe('Everyday Buddy API (e2e)', () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = moduleFixture.createNestApplication();
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
-    (app as unknown as { useBodyParser: (t: string, o: object) => void }).useBodyParser('raw', { type: ['audio/*', 'application/octet-stream'], limit: '4mb' });
+    (app as unknown as { useBodyParser: (t: string, o: object) => void }).useBodyParser('raw', { type: ['audio/*', 'image/*', 'application/octet-stream'], limit: '4mb' });
     await app.init();
   });
 
@@ -57,6 +57,53 @@ describe('Everyday Buddy API (e2e)', () => {
   it('keeps only known news interests', async () => {
     const res = await request(app.getHttpServer()).put('/v1/me/settings').set(auth()).send({ newsTopics: ['Sports', 'Politics', 'Gossip', 'Sports', 7] }).expect(200);
     expect(res.body.settings.newsTopics).toEqual(['Sports', 'Politics']);
+  });
+
+  it('sets, serves and removes a profile photo', async () => {
+    // The smallest valid JPEG header is enough: the server checks the first bytes, not the whole picture.
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0xff, 0xd9]);
+    await request(app.getHttpServer()).get('/v1/me/avatar').set(auth()).expect(404);
+    await request(app.getHttpServer()).put('/v1/me/avatar').set(auth()).set('content-type', 'image/jpeg').send(Buffer.from('not a picture')).expect(400);
+    const set = await request(app.getHttpServer()).put('/v1/me/avatar').set(auth()).set('content-type', 'image/jpeg').send(jpeg).expect(200);
+    expect(set.body.avatarAt).toBeTruthy();
+    const got = await request(app.getHttpServer()).get('/v1/me/avatar').set(auth()).buffer(true).parse((res, cb) => {
+      const parts: Buffer[] = [];
+      res.on('data', (c: Buffer) => parts.push(c));
+      res.on('end', () => cb(null, Buffer.concat(parts)));
+    }).expect(200);
+    expect(got.headers['content-type']).toContain('image/jpeg');
+    expect(Buffer.compare(got.body as Buffer, jpeg)).toBe(0);
+    const del = await request(app.getHttpServer()).delete('/v1/me/avatar').set(auth()).expect(200);
+    expect(del.body.avatarAt).toBeNull();
+    await request(app.getHttpServer()).get('/v1/me/avatar').set(auth()).expect(404);
+  });
+
+  it('edits the name and refuses a blank one', async () => {
+    const me = await request(app.getHttpServer()).patch('/v1/me').set(auth()).send({ name: '  Anu  ' }).expect(200);
+    expect(me.body.name).toBe('Anu');
+    expect(me.body.tokenVersion).toBeUndefined();
+    await request(app.getHttpServer()).patch('/v1/me').set(auth()).send({ name: '   ' }).expect(400);
+    await request(app.getHttpServer()).patch('/v1/me').set(auth()).send({ name: 'Test' }).expect(200);
+  });
+
+  it('changes the password and signs out other devices', async () => {
+    const other = await request(app.getHttpServer()).post('/v1/auth/login').send({ email: 'test@example.com', password: 'secret123' }).expect(200);
+    await request(app.getHttpServer()).post('/v1/me/password').set(auth()).send({ current: 'wrong-pass', password: 'newpass123' }).expect(401);
+    await request(app.getHttpServer()).post('/v1/me/password').set(auth()).send({ current: 'secret123', password: 'short1' }).expect(400);
+    await request(app.getHttpServer()).post('/v1/me/password').set(auth()).send({ current: 'secret123', password: 'nonumbers' }).expect(400);
+    const res = await request(app.getHttpServer()).post('/v1/me/password').set(auth()).send({ current: 'secret123', password: 'newpass123' }).expect(200);
+    // The old tokens stop working, everywhere.
+    await request(app.getHttpServer()).get('/v1/me').set(auth()).expect(401);
+    await request(app.getHttpServer()).get('/v1/me').set({ authorization: `Bearer ${other.body.accessToken}` }).expect(401);
+    await request(app.getHttpServer()).post('/v1/auth/refresh').send({ refreshToken: other.body.refreshToken }).expect(401);
+    // This device carries on with the new ones.
+    token = res.body.accessToken;
+    await request(app.getHttpServer()).get('/v1/me').set(auth()).expect(200);
+    await request(app.getHttpServer()).post('/v1/auth/login').send({ email: 'test@example.com', password: 'secret123' }).expect(401);
+    await request(app.getHttpServer()).post('/v1/auth/login').send({ email: 'test@example.com', password: 'newpass123' }).expect(200);
+    // Back to the old password for the tests below.
+    const back = await request(app.getHttpServer()).post('/v1/me/password').set(auth()).send({ current: 'newpass123', password: 'secret123' }).expect(200);
+    token = back.body.accessToken;
   });
 
   it('creates, completes and deletes a reminder', async () => {

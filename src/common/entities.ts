@@ -1,4 +1,4 @@
-import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn } from 'typeorm';
+import { Column, CreateDateColumn, Entity, Index, PrimaryColumn, PrimaryGeneratedColumn } from 'typeorm';
 
 export type Vehicle = 'car' | 'bike2' | 'cycle' | 'walk';
 
@@ -54,6 +54,19 @@ export class User {
   @Column('real', { default: 76.2673 }) lon: number;
   @Column('simple-json') settings: UserSettings;
   @CreateDateColumn() createdAt: Date;
+  /** Raised when the password changes, which signs out every other device. */
+  @Column({ default: 0 }) tokenVersion: number;
+  /** When the profile photo last changed (ms), or null without one. The app uses it to refetch the photo. */
+  @Column({ type: 'varchar', nullable: true }) avatarAt: string | null;
+}
+
+/** A profile photo, kept in the database so it survives deploys. Small: the app sends a resized JPEG. */
+@Entity()
+export class Avatar {
+  @PrimaryColumn() userId: number;
+  @Column() mime: string;
+  /** Base64, so the same column type works in SQLite and PostgreSQL. */
+  @Column('text') data: string;
 }
 
 @Entity()
@@ -127,4 +140,4 @@ export class WaterLog {
   @CreateDateColumn() createdAt: Date;
 }
 
-export const ENTITIES = [User, SavedRoute, AppNotification, Reminder, WaterLog];
+export const ENTITIES = [User, Avatar, SavedRoute, AppNotification, Reminder, WaterLog];

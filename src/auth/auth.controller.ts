@@ -4,7 +4,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import bcrypt from 'bcryptjs';
 import { IsEmail, IsNotEmpty, IsString, MinLength } from 'class-validator';
 import { Repository } from 'typeorm';
-import { Public, tokenClaims, TokenPayload, tokenUserValid } from '../common/auth.js';
+import { issueTokens, Public, TokenPayload, tokenUserValid } from '../common/auth.js';
 import { DEFAULT_SETTINGS, User } from '../common/entities.js';
 
 class RegisterDto {
@@ -27,11 +27,8 @@ class RefreshDto {
 export class AuthController {
   constructor(@InjectRepository(User) private users: Repository<User>, private jwt: JwtService) {}
 
-  private async tokens(user: User) {
-    return {
-      accessToken: await this.jwt.signAsync(tokenClaims(user, 'access'), { expiresIn: '1h' }),
-      refreshToken: await this.jwt.signAsync(tokenClaims(user, 'refresh'), { expiresIn: '30d' }),
-    };
+  private tokens(user: User) {
+    return issueTokens(this.jwt, user);
   }
 
   @Post('register')
