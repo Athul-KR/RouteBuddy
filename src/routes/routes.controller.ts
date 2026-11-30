@@ -20,7 +20,8 @@ class CreateRouteDto {
   @IsNumber() toLat: number;
   @IsNumber() toLon: number;
   @IsOptional() @IsIn(VEH) vehicle?: Vehicle;
-  @IsArray() @ArrayMaxSize(7) @IsInt({ each: true }) days: number[];
+  /** Weekdays, 0 = Sunday to 6 = Saturday. */
+  @IsArray() @ArrayMaxSize(7) @IsInt({ each: true }) @Min(0, { each: true }) @Max(6, { each: true }) days: number[];
   @Matches(/^\d{2}:\d{2}$/) departTime: string;
   @IsOptional() @IsInt() @Min(1) @Max(120) thresholdMin?: number;
   /** The option the user picked in the preview. Without it, the server plans the route itself. */
@@ -48,7 +49,8 @@ class UpdateRouteDto {
 }
 
 class ScheduleDto {
-  @IsArray() @ArrayMaxSize(7) @IsInt({ each: true }) days: number[];
+  /** Weekdays, 0 = Sunday to 6 = Saturday. */
+  @IsArray() @ArrayMaxSize(7) @IsInt({ each: true }) @Min(0, { each: true }) @Max(6, { each: true }) days: number[];
   @Matches(/^\d{2}:\d{2}$/) departTime: string;
 }
 
