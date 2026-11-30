@@ -252,4 +252,36 @@ describe('Everyday Buddy API (e2e)', () => {
     await request(app.getHttpServer()).get('/v1/dashboard').set({ authorization: `Bearer ${legacy}` }).expect(401);
     await request(app.getHttpServer()).get('/v1/dashboard').set({ authorization: `Bearer ${reg.body.accessToken}` }).expect(200);
   });
+
+  it('seeds a demo account with a week of history, once, and recreates what is missing', async () => {
+    const { DemoSeed } = await import('./../src/demo/demo-seed.js');
+    const { RoutingProvider } = await import('./../src/providers/providers.js');
+    const routing = app.get(RoutingProvider);
+    const real = routing.route.bind(routing);
+    routing.route = async () => ({ geometry: [[76.3086, 10.0261], [76.3636, 10.0107]], minutes: 21, distanceKm: 11.1 }) as Awaited<ReturnType<typeof real>>;
+    try {
+      const seed = app.get(DemoSeed);
+      await seed.seed('Demo.Seed@example.com', 'Test @123');
+      await seed.seed('demo.seed@example.com', 'Test @123');
+      const login = await request(app.getHttpServer()).post('/v1/auth/login').send({ email: 'demo.seed@example.com', password: 'Test @123' }).expect(200);
+      const h = { authorization: `Bearer ${login.body.accessToken}` };
+      const water = await request(app.getHttpServer()).get('/v1/water-logs').set(h).expect(200);
+      expect(water.body.ml).toBe(1050);
+      expect(water.body.history.map((x: { ml: number }) => x.ml)).toEqual([2250, 2650, 1750, 2500, 2900, 2600, 1050]);
+      expect(water.body.streak).toBe(3);
+      const routes = await request(app.getHttpServer()).get('/v1/routes').set(h).expect(200);
+      expect(routes.body.map((r: { name: string }) => r.name).sort()).toEqual(['Back home', 'Morning commute', 'Weekend ride']);
+      const notes = await request(app.getHttpServer()).get('/v1/notifications').set(h).expect(200);
+      expect(notes.body).toHaveLength(5);
+      // Newest first, each dated on its own past day.
+      const times = notes.body.map((n: { createdAt: string }) => new Date(n.createdAt).getTime());
+      expect([...times].sort((a, b) => b - a)).toEqual(times);
+      expect(Date.now() - times[0]).toBeGreaterThan(12 * 60 * 60 * 1000);
+      const rem = await request(app.getHttpServer()).get('/v1/reminders').set(h).expect(200);
+      expect(rem.body.all).toHaveLength(11);
+      expect(rem.body.today.filter((r: { done: boolean }) => r.done)).toHaveLength(2);
+    } finally {
+      routing.route = real;
+    }
+  });
 });

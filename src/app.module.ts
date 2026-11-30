@@ -18,6 +18,7 @@ import { RoutesController } from './routes/routes.controller.js';
 import { MeController } from './users/me.controller.js';
 import { ChatController } from './chat/chat.controller.js';
 import { VoiceController } from './voice/voice.controller.js';
+import { DemoSeed } from './demo/demo-seed.js';
 
 /**
  * Where data lives. With DATABASE_URL set (production) it's PostgreSQL, which survives deploys and restarts.
@@ -53,6 +54,6 @@ function databaseOptions(): TypeOrmModuleOptions {
     }),
   ],
   controllers: [AuthController, MeController, RoutesController, RemindersController, NotificationsController, InfoController, ChatController, VoiceController],
-  providers: [...PROVIDERS, RouteStatusService, GuideService, AlertsJob, { provide: APP_GUARD, useClass: JwtAuthGuard }],
+  providers: [...PROVIDERS, RouteStatusService, GuideService, AlertsJob, DemoSeed, { provide: APP_GUARD, useClass: JwtAuthGuard }],
 })
 export class AppModule {}
