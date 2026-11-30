@@ -59,6 +59,29 @@ export function untilNextHour(now = new Date()): string {
 }
 
 /**
+ * What an ElevenLabs error means for the user. A 401 is not always a bad key: ElevenLabs also uses it when the
+ * month's characters are used up or the key isn't allowed to make speech, so the reason in the body decides.
+ */
+export function voiceError(status: number, body: string, what: string): HttpException {
+  let reason = '';
+  try {
+    const d = (JSON.parse(body) as { detail?: { status?: string } | string }).detail;
+    reason = typeof d === 'object' && d ? (d.status ?? '') : '';
+  } catch {
+    // Not JSON: go by the status alone.
+  }
+  if (reason === 'quota_exceeded') {
+    return new ServiceUnavailableException("Buddy's voice has used up this month's speech allowance. Replies still show as text; voice comes back when the allowance resets.");
+  }
+  if (reason === 'missing_permissions') return new ServiceUnavailableException("The voice key on this server isn't allowed to make speech.");
+  if (reason === 'voice_not_found' || status === 404) return new BadRequestException("That voice isn't available any more. Pick another one.");
+  if (reason === 'paid_plan_required' || status === 402) return new BadRequestException('That voice needs a paid voice plan. Pick another one.');
+  if (status === 401) return new ServiceUnavailableException('Voice is not set up correctly on this server.');
+  if (status === 429) return new HttpException('Voice is busy right now. Try again in a minute.', HttpStatus.TOO_MANY_REQUESTS);
+  return new ServiceUnavailableException(`Couldn't ${what} right now. Try again in a moment.`);
+}
+
+/**
  * Audio being made for one reply, shared by every request for it: the chunks so far, and who is waiting for more.
  * The player may ask for the same link more than once (it probes, or reconnects), so it is made only once.
  */
@@ -66,6 +89,8 @@ class AudioJob {
   chunks: Buffer[] = [];
   done = false;
   failed = false;
+  /** Why it failed, for the user. */
+  error?: HttpException;
   private waiting = new Set<() => void>();
 
   add(chunk: Buffer) {
@@ -190,9 +215,7 @@ export class VoiceController {
   private async fail(res: globalThis.Response, what: string): Promise<never> {
     const body = await res.text().catch(() => '');
     this.log.error(`ElevenLabs ${what} failed: ${res.status} ${body.slice(0, 300)}`);
-    if (res.status === 401) throw new ServiceUnavailableException('Voice is not set up correctly on this server.');
-    if (res.status === 429) throw new HttpException('Voice is busy right now. Try again in a minute.', HttpStatus.TOO_MANY_REQUESTS);
-    throw new ServiceUnavailableException(`Couldn't ${what} right now. Try again in a moment.`);
+    throw voiceError(res.status, body, what);
   }
 
   /** The voices Buddy can speak with (for Settings), with the server's default first. */
@@ -233,10 +256,12 @@ export class VoiceController {
    * Starts reading [text] aloud and returns a link the phone's player opens directly. The audio streams while
    * ElevenLabs makes it, so playback starts in about a second instead of after the whole reply is ready.
    * The link is unguessable and expires after two minutes; it needs no login, since a player can't send one.
+   * The link is handed out once the first audio has arrived, so a failure comes back here as a message the app
+   * can show, rather than as a player error.
    */
   @Post('prepare')
   @HttpCode(200)
-  prepare(@UserId() userId: number, @Body() d: SpeakDto): { url: string } {
+  async prepare(@UserId() userId: number, @Body() d: SpeakDto): Promise<{ url: string }> {
     this.key();
     const text = speakable(d.text);
     if (!text) throw new BadRequestException('Nothing to read aloud.');
@@ -244,8 +269,13 @@ export class VoiceController {
     const lang = speechLang(text, d.lang), voice = d.voice ?? VOICE_ID;
     const key = this.audioKey(voice, lang, text);
     // Heard before (the same reply again, or a sample already played): no new audio is made, so nothing is counted.
-    const job = this.cached(key);
-    if (!job) this.count(userId, d.sample ? 'sample' : 'tts');
+    let job = this.cached(key);
+    if (!job) {
+      this.count(userId, d.sample ? 'sample' : 'tts');
+      job = this.make({ text, lang, voice, key });
+    }
+    await job.next(0);
+    if (job.failed) throw job.error ?? new ServiceUnavailableException("Couldn't read that aloud right now. Try again in a moment.");
     const id = randomBytes(18).toString('base64url');
     this.tickets.set(id, { text, lang, voice, key, job }, 2 * 60 * 1000);
     return { url: `/v1/voice/stream/${id}.mp3` };
@@ -285,7 +315,9 @@ export class VoiceController {
           signal: AbortSignal.timeout(60000),
         });
         if (!res.ok || !res.body) {
-          this.log.error(`ElevenLabs stream failed: ${res.status} ${(await res.text().catch(() => '')).slice(0, 300)}`);
+          const body = await res.text().catch(() => '');
+          this.log.error(`ElevenLabs stream failed: ${res.status} ${body.slice(0, 300)}`);
+          job.error = voiceError(res.status, body, 'read that aloud');
           return job.finish(true);
         }
         for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) job.add(Buffer.from(chunk));

@@ -170,16 +170,35 @@ describe('Everyday Buddy API (e2e)', () => {
     // A voice id is only letters and digits, so it can't change the ElevenLabs address.
     await request(app.getHttpServer()).post('/v1/voice/speak').set(auth()).send({ text: 'Hi', voice: '../../x' }).expect(400);
     await request(app.getHttpServer()).get('/v1/voice/voices').expect(401);
-    // Streaming: a login makes a link; the link itself needs none, and an unknown one is refused.
-    await request(app.getHttpServer()).post('/v1/voice/prepare').send({ text: 'Hi' }).expect(401);
-    await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: '**' }).expect(400);
-    const prep = await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: 'Hello there' }).expect(200);
-    expect(prep.body.url).toMatch(/^\/v1\/voice\/stream\/[A-Za-z0-9_-]{20,}\.mp3$/);
-    // Voice samples from Settings are short, and have their own allowance.
-    await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: 'Hi '.repeat(200), sample: true }).expect(400);
-    await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: 'Hi, I am Buddy.', sample: true }).expect(200);
-    await request(app.getHttpServer()).get('/v1/voice/stream/not-a-real-link.mp3').expect(404);
-    if (saved === undefined) delete process.env.ELEVENLABS_API_KEY; else process.env.ELEVENLABS_API_KEY = saved;
+    // ElevenLabs stand-in: audio, unless the text asks for a used-up allowance (which ElevenLabs sends as a 401).
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!url.startsWith('https://api.elevenlabs.io/')) return realFetch(input, init);
+      if (typeof init?.body === 'string' && init.body.includes('quota please')) {
+        return new Response(JSON.stringify({ detail: { status: 'quota_exceeded', message: 'quota' } }), { status: 401 });
+      }
+      return new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00]), { status: 200, headers: { 'content-type': 'audio/mpeg' } });
+    }) as typeof fetch;
+    try {
+      // Streaming: a login makes a link; the link itself needs none, and an unknown one is refused.
+      await request(app.getHttpServer()).post('/v1/voice/prepare').send({ text: 'Hi' }).expect(401);
+      await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: '**' }).expect(400);
+      const prep = await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: 'Hello there' }).expect(200);
+      expect(prep.body.url).toMatch(/^\/v1\/voice\/stream\/[A-Za-z0-9_-]{20,}\.mp3$/);
+      const audio = await request(app.getHttpServer()).get(prep.body.url).buffer(true).expect(200);
+      expect(audio.headers['content-type']).toBe('audio/mpeg');
+      // A failure comes back from prepare as a message the app can show, not as a broken audio link.
+      const quota = await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: 'quota please' }).expect(503);
+      expect(quota.body.message).toContain("used up this month's speech allowance");
+      // Voice samples from Settings are short, and have their own allowance.
+      await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: 'Hi '.repeat(200), sample: true }).expect(400);
+      await request(app.getHttpServer()).post('/v1/voice/prepare').set(auth()).send({ text: 'Hi, I am Buddy.', sample: true }).expect(200);
+      await request(app.getHttpServer()).get('/v1/voice/stream/not-a-real-link.mp3').expect(404);
+    } finally {
+      globalThis.fetch = realFetch;
+      if (saved === undefined) delete process.env.ELEVENLABS_API_KEY; else process.env.ELEVENLABS_API_KEY = saved;
+    }
   });
 
   it('logs and undoes water', async () => {
